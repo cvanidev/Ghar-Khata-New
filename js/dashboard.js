@@ -263,8 +263,8 @@ function quickLog(type, volumeMl = null) {
             : db.rates.newspaperWeekday;
 
         cost = getEffectiveRate(timeline, targetDateStr);
-        name = ITEM.NEWSPAPER;
-        category = CATEGORY.SUBSCRIBED_BILLS;
+        name = "Newspaper";
+        category = "Subscribed Bills";
         qty = 1;
         unit = "Nos";
     }
@@ -278,8 +278,8 @@ function quickLog(type, volumeMl = null) {
         );
 
         cost = qty * rate;
-        name = ITEM.MILK;
-        category = CATEGORY.DAIRY;
+        name = "Milk";
+        category = "Dairy";
         unit = "Litre";
 
         const contributionMode =
