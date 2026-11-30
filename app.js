@@ -5,12 +5,309 @@ let apiKey = localStorage.getItem('gk_api_key');
 if (!apiKey) {
     apiKey = prompt("🔑 Enter your Ghar-Khata Secret Token to synchronize:");
     if (apiKey) {
+        apiKey = apiKey.trim();
         localStorage.setItem('gk_api_key', apiKey);
     }
 }
 
 const BASE_URL = "https://script.google.com/macros/s/AKfycbzONERqJZJknMPc1E7qfNKeTTj0ZNii69yC88ydGxalbI0yFyRNVNg4EM1fwBIT7o0/exec";
-const BACKEND_API_URL = `${BASE_URL}?token=${apiKey}`;
+const BACKEND_API_URL = `${BASE_URL}?token=${encodeURIComponent(apiKey || '')}`;
+
+// Persisted operations are sent one at a time. They are never replaced by a
+// full-ledger snapshot, so one device cannot overwrite another device's rows.
+const SYNC_QUEUE_KEY = 'gk_v7_sync_queue';
+let syncQueue = [];
+try {
+    syncQueue = JSON.parse(localStorage.getItem(SYNC_QUEUE_KEY) || '[]');
+    if (!Array.isArray(syncQueue)) syncQueue = [];
+} catch (error) {
+    console.error('Could not read the pending sync queue:', error);
+    syncQueue = [];
+}
+
+let syncInProgress = false;
+let pullInProgress = false;
+
+function saveSyncQueue() {
+    localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(syncQueue));
+}
+
+function isBackendConfigured() {
+    return Boolean(apiKey && apiKey.trim()) &&
+        !BACKEND_API_URL.includes('YOUR_DEPLOYED_APPS_SCRIPT');
+}
+
+async function sendBackendRequest(payload, method = 'POST') {
+    const options = {
+        method,
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' }
+    };
+
+    if (method === 'POST') {
+        options.body = JSON.stringify(payload);
+    }
+
+    // A readable response is required so the app can verify each server write.
+    const response = await fetch(BACKEND_API_URL, options);
+
+    if (!response.ok) {
+        throw new Error(`Server returned HTTP ${response.status}`);
+    }
+
+    const data = await response.json();
+
+    if (!data || data.status === 'error' || data.error) {
+        throw new Error(data?.message || data?.error || 'The server did not confirm the operation.');
+    }
+
+    return data;
+}
+
+function enqueueSyncOperation(action, value) {
+    const queueId = `sync_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    if (action === 'config') {
+        // Only the newest configuration needs to be sent.
+        syncQueue = syncQueue.filter(operation => operation.action !== 'config');
+        syncQueue.push({
+            queueId,
+            action: 'config',
+            config: JSON.parse(JSON.stringify(value)),
+            queuedAt: new Date().toISOString()
+        });
+    } else {
+        const id = action === 'delete' ? value : value?.id;
+        if (!id) {
+            console.error('Cannot queue a ledger operation without an ID:', action, value);
+            setSyncStatus('Sync Error');
+            return;
+        }
+
+        // Keep only the latest pending operation for this ledger ID.
+        syncQueue = syncQueue.filter(operation => operation.id !== id);
+        syncQueue.push(action === 'delete'
+            ? { queueId, action: 'delete', id, queuedAt: new Date().toISOString() }
+            : {
+                queueId,
+                action: 'upsert',
+                id,
+                item: JSON.parse(JSON.stringify(value)),
+                queuedAt: new Date().toISOString()
+            });
+    }
+
+    saveSyncQueue();
+    flushSyncQueue();
+}
+
+async function flushSyncQueue() {
+    if (syncInProgress || pullInProgress) return;
+    if (!navigator.onLine) {
+        setSyncStatus(syncQueue.length ? 'Offline - Pending' : 'Offline');
+        return;
+    }
+    if (!isBackendConfigured()) {
+        setSyncStatus('Local Only');
+        return;
+    }
+    if (syncQueue.length === 0) {
+        setSyncStatus('Synced');
+        return;
+    }
+
+    syncInProgress = true;
+    setSyncStatus('Syncing...');
+
+    try {
+        while (syncQueue.length > 0) {
+            const operation = syncQueue[0];
+            let payload;
+
+            if (operation.action === 'upsert') {
+                payload = { action: 'upsert', item: operation.item };
+            } else if (operation.action === 'delete') {
+                payload = { action: 'delete', id: operation.id };
+            } else if (operation.action === 'config') {
+                payload = { config: operation.config };
+            } else {
+                throw new Error(`Unknown queued operation: ${operation.action}`);
+            }
+
+            const result = await sendBackendRequest(payload, 'POST');
+
+            // The deployed Apps Script confirms successful writes with status=success.
+            if (result.status !== 'success') {
+                throw new Error(result.message || 'The server did not confirm the write.');
+            }
+
+            const completedIndex = syncQueue.findIndex(entry => entry.queueId === operation.queueId);
+            if (completedIndex !== -1) {
+                syncQueue.splice(completedIndex, 1);
+                saveSyncQueue();
+            }
+        }
+
+        setSyncStatus(syncQueue.length ? 'Syncing...' : 'Synced');
+        console.log('All pending Ghar-Khata changes were confirmed by Google Sheets.');
+    } catch (error) {
+        setSyncStatus('Sync Failed');
+        console.error('Cloud synchronization failed. Pending operation retained:', error);
+    } finally {
+        syncInProgress = false;
+    }
+}
+
+function normalizeLedgerItem(row) {
+    if (!row || typeof row !== 'object') return null;
+
+    // Support the Apps Script response's sheet-header names as well as
+    // the lower-case property names used by the browser application.
+    const get = (...keys) => {
+        for (const key of keys) {
+            if (row[key] !== undefined && row[key] !== null) return row[key];
+        }
+        return '';
+    };
+
+    const id = get('id', 'ID');
+    if (!id) return null;
+
+    return {
+        ...row,
+        id: String(id),
+        date: get('date', 'Date', 'timestamp'),
+        name: get('name', 'Name', 'item', 'Item', 'itemName'),
+        category: get('category', 'Category', 'cat'),
+        qty: get('qty', 'Qty', 'quantity'),
+        unit: get('unit', 'Unit'),
+        amount: get('amount', 'Amount', 'total'),
+        status: get('status', 'Status') || 'Delivered',
+        comment: get('comment', 'Comment'),
+        contributor: get('contributor', 'Contributor') || 'Self',
+        share: get('share', 'ContributionPercent') ?? 0
+    };
+}
+
+function saveConfig() {
+    alphabetizeCatalogItems();
+    localStorage.setItem('gk_v7_config', JSON.stringify(db));
+    if (typeof renderSettingsWorkspace === 'function') {
+        renderSettingsWorkspace();
+    }
+    enqueueSyncOperation('config', db);
+}
+
+function saveInventory(changedItem = null) {
+    localStorage.setItem('gk_v7_inventory', JSON.stringify(inventory));
+    renderDashboardLedger();
+
+    // Every new/edited record is sent individually by its stable ID.
+    if (changedItem) {
+        enqueueSyncOperation('upsert', changedItem);
+    }
+}
+
+async function pullDatabaseFromSheet() {
+    if (pullInProgress) return;
+
+    if (!navigator.onLine) {
+        setSyncStatus(syncQueue.length ? 'Offline - Pending' : 'Offline');
+        renderDashboardLedger();
+        return;
+    }
+    if (!isBackendConfigured()) {
+        setSyncStatus('Local Only');
+        renderDashboardLedger();
+        return;
+    }
+
+    pullInProgress = true;
+    setSyncStatus('Syncing...');
+
+    try {
+        const data = await sendBackendRequest(null, 'GET');
+
+        if (!Array.isArray(data.inventory)) {
+            throw new Error('The server response did not contain a valid inventory list.');
+        }
+
+        // The cloud is the baseline. Pending local operations are then replayed
+        // over it, so an offline delete cannot be undone by the next pull.
+        const remoteItems = data.inventory
+            .map(normalizeLedgerItem)
+            .filter(Boolean);
+        const merged = new Map(remoteItems.map(item => [item.id, item]));
+
+        for (const operation of syncQueue) {
+            if (operation.action === 'delete') {
+                merged.delete(operation.id);
+            } else if (operation.action === 'upsert' && operation.item?.id) {
+                merged.set(operation.item.id, normalizeLedgerItem(operation.item) || operation.item);
+            }
+        }
+
+        inventory = Array.from(merged.values());
+
+        // Do not overwrite a locally changed configuration while its update
+        // is waiting in the queue.
+        const hasPendingConfig = syncQueue.some(operation => operation.action === 'config');
+        if (data.config && !hasPendingConfig) {
+            db = data.config;
+            alphabetizeCatalogItems();
+            localStorage.setItem('gk_v7_config', JSON.stringify(db));
+        }
+
+        localStorage.setItem('gk_v7_inventory', JSON.stringify(inventory));
+
+        initDashboardDropdowns();
+        renderDashboardLedger();
+
+        const reportsScreen = document.getElementById('screen-reports');
+        if (reportsScreen && !reportsScreen.classList.contains('hidden')) {
+            const billScope = document.getElementById('vendor-bill-scope');
+            if (billScope && !billScope.disabled) {
+                document.getElementById('btn-generate-bill')?.click();
+            } else {
+                document.getElementById('btn-generate-rep')?.click();
+            }
+        }
+
+        pullInProgress = false;
+        await flushSyncQueue();
+    } catch (error) {
+        setSyncStatus('Sync Failed');
+        console.error('Cloud synchronization download failed:', error);
+        renderDashboardLedger();
+    } finally {
+        pullInProgress = false;
+    }
+}
+
+function syncForce() {
+    pullDatabaseFromSheet();
+    alert('Pull Sync requested from Cloud!');
+}
+
+function setSyncStatus(status) {
+    const ind = document.getElementById('sync-indicator');
+    if (!ind) return;
+
+    ind.innerText = status;
+
+    if (status === 'Synced') {
+        ind.className = "text-xxs px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-400 font-bold uppercase tracking-wider";
+    } else if (status === 'Syncing...') {
+        ind.className = "text-xxs px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-950/80 dark:text-amber-400 font-bold uppercase tracking-wider animate-pulse";
+    } else if (status === 'Offline' || status === 'Offline - Pending' || status === 'Local Only') {
+        ind.className = "text-xxs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 font-bold uppercase tracking-wider";
+    } else {
+        ind.className = "text-xxs px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 dark:bg-rose-950/80 dark:text-rose-400 font-bold uppercase tracking-wider";
+    }
+}
+
+window.addEventListener('online', flushSyncQueue);
+window.addEventListener('offline', () => {
+    setSyncStatus(syncQueue.length ? 'Offline - Pending' : 'Offline');
+});
 
 if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
@@ -20,6 +317,7 @@ if ('serviceWorker' in navigator) {
                 reg.update();
                 reg.addEventListener('updatefound', () => {
                     const newWorker = reg.installing;
+                    if (!newWorker) return;
                     newWorker.addEventListener('statechange', () => {
                         if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
                             newWorker.postMessage('SKIP_WAITING');
@@ -71,258 +369,6 @@ function alphabetizeCatalogItems() {
         });
     }
 }
-
-// Pending operations are kept on this device until the server confirms them.
-const PENDING_SYNC_KEY = 'gk_v7_pending_operations';
-let cloudSyncPromise = null;
-
-function getPendingCloudOperations() {
-    try {
-        return JSON.parse(localStorage.getItem(PENDING_SYNC_KEY)) || [];
-    } catch (error) {
-        console.error("Could not read pending sync operations:", error);
-        return [];
-    }
-}
-
-function storePendingCloudOperations(operations) {
-    localStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(operations));
-}
-
-function queueCloudOperation(operation) {
-    const pending = getPendingCloudOperations();
-    pending.push({
-        queueId: 'sync_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
-        ...operation
-    });
-    storePendingCloudOperations(pending);
-    processCloudQueue();
-}
-
-function saveConfig() {
-    alphabetizeCatalogItems();
-    localStorage.setItem('gk_v7_config', JSON.stringify(db));
-    if (typeof renderSettingsWorkspace === 'function') {
-        renderSettingsWorkspace();
-    }
-    triggerCloudPush();
-}
-
-function saveInventory(operation) {
-    localStorage.setItem('gk_v7_inventory', JSON.stringify(inventory));
-    if (operation) queueCloudOperation(operation);
-    renderDashboardLedger();
-}
-
-// Configuration is synchronised separately. Saving configuration never
-// replaces the Ledger.
-function triggerCloudPush() {
-    queueCloudOperation({
-        action: 'config',
-        config: JSON.parse(JSON.stringify(db))
-    });
-}
-
-async function verifyCloudOperation(operation) {
-    const verifyUrl = BACKEND_API_URL + '&_verify=' + Date.now();
-    const response = await fetch(verifyUrl, { cache: 'no-store' });
-    const data = await response.json();
-
-    if (!data || data.error) {
-        throw new Error((data && data.error) || 'Could not verify the server response.');
-    }
-
-    const cloudInventory = Array.isArray(data.inventory) ? data.inventory : [];
-
-    if (operation.action === 'upsert') {
-        return cloudInventory.some(row => String(row.id) === String(operation.item.id));
-    }
-
-    if (operation.action === 'delete') {
-        return !cloudInventory.some(row => String(row.id) === String(operation.id));
-    }
-
-    if (operation.action === 'config') {
-        return JSON.stringify(data.config) === JSON.stringify(operation.config);
-    }
-
-    return false;
-}
-
-async function processCloudQueue() {
-    if (cloudSyncPromise) return cloudSyncPromise;
-
-    cloudSyncPromise = (async () => {
-        if (!navigator.onLine || BACKEND_API_URL.includes("YOUR_DEPLOYED_APPS_SCRIPT")) {
-            setSyncStatus('Local Only');
-            return;
-        }
-
-        if (!getPendingCloudOperations().length) return;
-
-        setSyncStatus('Syncing...');
-
-        // Reload the queue each time so operations added while another
-        // operation is being verified cannot be lost.
-        while (navigator.onLine) {
-            const pending = getPendingCloudOperations();
-            if (!pending.length) break;
-
-            const operation = pending[0];
-
-            let payload;
-            if (operation.action === 'upsert') {
-                payload = { action: 'upsert', item: operation.item };
-            } else if (operation.action === 'delete') {
-                payload = { action: 'delete', id: operation.id };
-            } else if (operation.action === 'config') {
-                payload = { config: operation.config };
-            } else {
-                throw new Error('Unknown pending synchronization operation.');
-            }
-
-            // The POST response is opaque in no-cors mode. A readable GET
-            // immediately afterwards verifies that the server applied it.
-            await fetch(BACKEND_API_URL, {
-                method: 'POST',
-                mode: 'no-cors',
-                headers: { 'Content-Type': 'text/plain' },
-                body: JSON.stringify(payload)
-            });
-
-            const verified = await verifyCloudOperation(operation);
-            if (!verified) {
-                throw new Error('The server did not confirm operation: ' + operation.action);
-            }
-
-            const latestPending = getPendingCloudOperations();
-            storePendingCloudOperations(
-                latestPending.filter(item => item.queueId !== operation.queueId)
-            );
-        }
-
-        setSyncStatus(getPendingCloudOperations().length ? 'Local Only' : 'Synced');
-    })()
-    .catch(error => {
-        setSyncStatus(navigator.onLine ? 'Failed' : 'Local Only');
-        console.error("Cloud synchronization failed; operation retained for retry:", error);
-    })
-    .finally(() => {
-        cloudSyncPromise = null;
-    });
-
-    return cloudSyncPromise;
-}
-
-function applyPendingOperationsToDownloadedData(downloadedInventory, downloadedConfig) {
-    let mergedInventory = downloadedInventory;
-    let mergedConfig = downloadedConfig;
-    const pending = getPendingCloudOperations();
-
-    pending.forEach(operation => {
-        if (operation.action === 'upsert' && operation.item) {
-            const id = String(operation.item.id);
-            const index = mergedInventory.findIndex(row => String(row.id) === id);
-            if (index >= 0) mergedInventory[index] = operation.item;
-            else mergedInventory.push(operation.item);
-        } else if (operation.action === 'delete') {
-            mergedInventory = mergedInventory.filter(
-                row => String(row.id) !== String(operation.id)
-            );
-        } else if (operation.action === 'config') {
-            mergedConfig = operation.config;
-        }
-    });
-
-    return { inventory: mergedInventory, config: mergedConfig };
-}
-
-function pullDatabaseFromSheet() {
-    if (!navigator.onLine || BACKEND_API_URL.includes("YOUR_DEPLOYED_APPS_SCRIPT")) {
-        setSyncStatus('Local Only');
-        renderDashboardLedger();
-        return;
-    }
-
-    setSyncStatus('Syncing...');
-
-    fetch(BACKEND_API_URL + '&_pull=' + Date.now(), { cache: 'no-store' })
-    .then(res => {
-        if (!res.ok) throw new Error('Cloud download failed: HTTP ' + res.status);
-        return res.json();
-    })
-    .then(data => {
-        if (!data || data.error) {
-            throw new Error((data && data.error) || 'Invalid response from cloud.');
-        }
-
-        const rawInventory = Array.isArray(data.inventory)
-            ? data.inventory
-            : (Array.isArray(data) ? data : []);
-
-        const downloadedInventory = rawInventory.map(row => {
-            const sanitizedRow = {};
-            Object.keys(row).forEach(key => {
-                sanitizedRow[key.trim().toLowerCase()] = row[key];
-            });
-            return sanitizedRow;
-        });
-
-        const merged = applyPendingOperationsToDownloadedData(
-            downloadedInventory,
-            data.config || db
-        );
-
-        inventory = merged.inventory;
-        db = merged.config;
-
-        alphabetizeCatalogItems();
-        localStorage.setItem('gk_v7_config', JSON.stringify(db));
-        localStorage.setItem('gk_v7_inventory', JSON.stringify(inventory));
-
-        setSyncStatus(getPendingCloudOperations().length ? 'Syncing...' : 'Synced');
-        initDashboardDropdowns();
-        renderDashboardLedger();
-
-        if (!document.getElementById('screen-reports').classList.contains('hidden')) {
-            const isBillScreenActive = !document.getElementById('vendor-bill-scope').disabled;
-            if (isBillScreenActive) {
-                document.getElementById('btn-generate-bill').click();
-            } else {
-                document.getElementById('btn-generate-rep').click();
-            }
-        }
-
-        if (getPendingCloudOperations().length) processCloudQueue();
-    })
-    .catch(err => {
-        setSyncStatus('Failed');
-        console.error("Cloud synchronization download failed:", err);
-        renderDashboardLedger();
-    });
-}
-
-function syncForce() {
-    pullDatabaseFromSheet();
-    alert("Pull Sync requested from Cloud!");
-}
-
-function setSyncStatus(status) {
-    const ind = document.getElementById('sync-indicator');
-    ind.innerText = status;
-    if (status === 'Synced') {
-        ind.className = "text-xxs px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-400 font-bold uppercase tracking-wider";
-    } else if (status === 'Syncing...') {
-        ind.className = "text-xxs px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-950/80 dark:text-amber-400 font-bold uppercase tracking-wider animate-pulse";
-    } else {
-        ind.className = "text-xxs px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 dark:bg-rose-950/80 dark:text-rose-400 font-bold uppercase tracking-wider";
-    }
-}
-
-window.addEventListener('online', () => {
-    processCloudQueue();
-    pullDatabaseFromSheet();
-});
 
 // ==========================================
 // 2. RATE RULES, DUPLICATION, RENDERING & UTILS
@@ -600,7 +646,7 @@ document.getElementById('manual-form').addEventListener('submit', (e) => {
     };
 
     inventory.push(entry);
-    saveInventory({ action: 'upsert', item: entry });
+    saveInventory(entry);
     
     e.target.reset();
     initDashboardDropdowns();
@@ -640,7 +686,7 @@ function quickLog(type, volumeMl = null) {
     };
 
     inventory.push(entry);
-    saveInventory({ action: 'upsert', item: entry });
+    saveInventory(entry);
 }
 
 // ==========================================
@@ -669,19 +715,32 @@ function logAbsence() {
     };
 
     inventory.push(entry);
-    saveInventory({ action: 'upsert', item: entry });
+    saveInventory(entry);
     document.getElementById('absent-reason').value = "";
 }
 
 function deleteLedgerRow(rowId) {
-    if (confirm("Are you sure you want to permanently delete this logged item row?")) {
-        inventory = inventory.filter(entry => String(entry.id) !== String(rowId));
-        saveInventory({ action: 'delete', id: rowId });
-        if(document.getElementById('vendor-bill-scope').disabled) {
-            document.getElementById('btn-generate-rep').click();
-        } else {
-            document.getElementById('btn-generate-bill').click();
-        }
+    if (!confirm("Are you sure you want to permanently delete this logged item row?")) {
+        return;
+    }
+
+    const existingItem = inventory.find(entry => String(entry.id || entry.ID) === String(rowId));
+    if (!existingItem) {
+        alert("This item could not be found in the current list. Please refresh and try again.");
+        return;
+    }
+
+    // Remove locally immediately, then queue a permanent server-side delete by ID.
+    inventory = inventory.filter(entry => String(entry.id || entry.ID) !== String(rowId));
+    localStorage.setItem('gk_v7_inventory', JSON.stringify(inventory));
+    renderDashboardLedger();
+    enqueueSyncOperation('delete', String(rowId));
+
+    const billScope = document.getElementById('vendor-bill-scope');
+    if (billScope && billScope.disabled) {
+        document.getElementById('btn-generate-rep')?.click();
+    } else {
+        document.getElementById('btn-generate-bill')?.click();
     }
 }
 
