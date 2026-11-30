@@ -105,24 +105,3 @@ function updateThemeUIButton(isDark) {
     const btn = document.getElementById('btn-toggle-dark');
     if(btn) btn.innerText = isDark ? "☀️ Light" : "🌙 Dark";
 }
-
-window.onload = () => { 
-    const savedTheme = localStorage.getItem('gk_theme');
-    const systemPrefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-    const activeDark = savedTheme === 'dark' || (!savedTheme && systemPrefersDark);
-    
-    if (activeDark) {
-        document.documentElement.classList.add('dark');
-    } else {
-        document.documentElement.classList.remove('dark');
-    }
-    updateThemeUIButton(activeDark);
-
-    // Initialize Default Dates to Today's Local Date
-    const today = getLocalDateString();
-    if(document.getElementById('main-date')) document.getElementById('main-date').value = today;
-    if(document.getElementById('quick-log-date')) document.getElementById('quick-log-date').value = today;
-
-    pullDatabaseFromSheet();
-    initDashboardDropdowns(); 
-};

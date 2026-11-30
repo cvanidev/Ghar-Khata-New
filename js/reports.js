@@ -328,16 +328,10 @@ document.getElementById('btn-generate-rep').addEventListener('click', () => {
 });
 
 function deleteLedgerRow(rowId) {
-    if (confirm("Are you sure you want to permanently delete this logged item row?")) {
-        const entry = inventory.find(e => e.id === rowId);
+    if (!confirm("Are you sure you want to permanently delete this logged item row?")) return;
 
-        if (entry) {
-            entry.deleted = true;
-            entry.syncStatus = SYNC.PENDING;
-            entry.lastModified = Date.now();
-        }
-        saveInventory();
-        if(document.getElementById('vendor-bill-scope').disabled) {
+    if (deleteLedgerEntry(rowId)) {
+        if (document.getElementById('vendor-bill-scope').disabled) {
             document.getElementById('btn-generate-rep').click();
         } else {
             document.getElementById('btn-generate-bill').click();

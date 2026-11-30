@@ -180,6 +180,8 @@ document.getElementById('manual-form').addEventListener('submit', (e) => {
     const contributor = mainContributor.value;
     const share = parseInt(mainShare.value, 10);
 
+    let entryToSync = null;
+
     if (editingEntryId) {
 
         const index = inventory.findIndex(i => i.id === editingEntryId);
@@ -206,6 +208,7 @@ document.getElementById('manual-form').addEventListener('submit', (e) => {
             lastModified: Date.now(),
             syncStatus: SYNC.PENDING
         };
+        entryToSync = inventory[index];
 
         editingEntryId = null;
         document.getElementById('save-btn').textContent = "💾 Save Entry";
@@ -213,7 +216,7 @@ document.getElementById('manual-form').addEventListener('submit', (e) => {
 
     } else {
 
-        inventory.push(createEntry({
+        entryToSync = createEntry({
             date: finalDate.toISOString(),
             name,
             category,
@@ -223,10 +226,11 @@ document.getElementById('manual-form').addEventListener('submit', (e) => {
             comment: finalComment,
             contributor,
             share
-        }));
+        });
+        inventory.push(entryToSync);
 
     }
-    saveInventory();
+    saveInventory(entryToSync);
 
     document.getElementById('save-btn').textContent = "💾 Save Entry";
     editingEntryId = null;
@@ -304,7 +308,7 @@ function quickLog(type, volumeMl = null) {
         if (!proceed) return;
     }
 
-    inventory.push(createEntry({
+    const newEntry = createEntry({
         date: finalDate.toISOString(),
         name,
         category,
@@ -313,9 +317,9 @@ function quickLog(type, volumeMl = null) {
         amount: cost,
         contributor,
         share
-    }));
-
-    saveInventory();
+    });
+    inventory.push(newEntry);
+    saveInventory(newEntry);
 }
 
 function logAbsence() {
@@ -334,7 +338,7 @@ function logAbsence() {
         if (!proceed) return;
     }
 
-    inventory.push(createEntry({
+    const newEntry = createEntry({
         date: finalDate.toISOString(),
         name,
         category,
@@ -343,8 +347,9 @@ function logAbsence() {
         amount: 0,
         status: STATUS.ABSENT,
         comment: reason
-    }));
-    saveInventory();
+    });
+    inventory.push(newEntry);
+    saveInventory(newEntry);
     document.getElementById('absent-reason').value = "";
 }
 

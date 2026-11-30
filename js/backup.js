@@ -37,91 +37,44 @@ function exportBackup() {
 }
 
 function importBackup(file) {
-
     if (!file) return;
-
     const reader = new FileReader();
-
-    reader.onload = function (e) {
-
+    reader.onload = function (event) {
         try {
-
-            const backup = JSON.parse(e.target.result);
-
-            // Validate backup
+            const backup = JSON.parse(event.target.result);
             if (!backup.db || !Array.isArray(backup.inventory) ||
-                !backup.inventory.every(row => row && typeof row === "object" && !Array.isArray(row)) ||
+                !backup.inventory.every(row => row && typeof row === 'object' && !Array.isArray(row)) ||
                 !Array.isArray(backup.db.categories)) {
                 alert("❌ Invalid Ghar Khata backup.");
                 return;
             }
 
-            const exported =
-                backup.exportedAt
-                    ? new Date(backup.exportedAt).toLocaleString("en-IN")
-                    : "Unknown";
-
-            const proceed = confirm(
-
-`Restore this backup?
-
-Exported:
-${exported}
-
-Transactions:
-${backup.inventory.length}
-
-Categories:
-${backup.db.categories.length}
-
-⚠️ This will replace ALL existing local data.
-
-Continue?`
-
-            );
-
+            const exported = backup.exportedAt
+                ? new Date(backup.exportedAt).toLocaleString("en-IN")
+                : "Unknown";
+            const proceed = confirm(`Restore this backup?\n\nExported: ${exported}\n\nTransactions: ${backup.inventory.length}\nCategories: ${backup.db.categories.length}\n\n⚠️ This replaces local data on this device. Existing cloud-only records will be retained during synchronization.\n\nContinue?`);
             if (!proceed) return;
 
             db = normalizeDatabase(backup.db);
-            inventory = normalizeInventory(backup.inventory);
-            markLocalChange();
-
-            localStorage.setItem(
-                STORAGE.CONFIG,
-                JSON.stringify(db)
-            );
-
-            localStorage.setItem(
-                STORAGE.INVENTORY,
-                JSON.stringify(inventory)
-            );
-
+            inventory = normalizeInventory(backup.inventory).map(item => ({
+                ...item,
+                lastModified: Date.now(),
+                syncStatus: SYNC.PENDING
+            }));
+            localStorage.setItem(STORAGE.CONFIG, JSON.stringify(db));
+            localStorage.setItem(STORAGE.INVENTORY, JSON.stringify(inventory));
             alphabetizeCatalogItems();
-
             initDashboardDropdowns();
-
             renderSettingsWorkspace();
-
             renderDashboardLedger();
-
-            triggerCloudPush();
-
-            alert("✅ Backup restored successfully.");
-
-        }
-
-        catch (err) {
-
-            console.error(err);
-
+            queueAllInventoryForSync();
+            alert("✅ Backup restored locally. Cloud synchronization has been queued.");
+        } catch (error) {
+            console.error(error);
             alert("❌ Invalid backup file.");
-
         }
-
     };
-
     reader.readAsText(file);
-
 }
 
 document
